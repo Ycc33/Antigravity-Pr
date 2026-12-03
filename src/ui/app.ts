@@ -335,6 +335,68 @@ function mountShell() {
   const prList = el("div", "pr-list");
   sidebar.appendChild(prList);
 
+  const DEFAULT_SIDEBAR_WIDTH = 316;
+  const MIN_SIDEBAR_WIDTH = 220;
+  let currentSidebarWidth = DEFAULT_SIDEBAR_WIDTH;
+
+  function maxSidebarWidth(): number {
+    const winW = window.innerWidth || 1200;
+    return Math.max(MIN_SIDEBAR_WIDTH + 20, Math.min(600, Math.floor(winW * 0.55)));
+  }
+
+  function applySidebarWidth(nextWidth: number) {
+    const clamped = Math.max(MIN_SIDEBAR_WIDTH, Math.min(maxSidebarWidth(), Math.round(nextWidth)));
+    currentSidebarWidth = clamped;
+    document.documentElement.style.setProperty("--sidebar-width", `${clamped}px`);
+  }
+
+  const resizer = el("div", "sidebar-resizer");
+  resizer.title = "拖拽调整宽度（双击恢复默认）";
+
+  let dragStartX = 0;
+  let dragStartWidth = DEFAULT_SIDEBAR_WIDTH;
+  let dragging = false;
+
+  resizer.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    dragging = true;
+    dragStartX = e.clientX;
+    dragStartWidth = sidebar.getBoundingClientRect().width || currentSidebarWidth;
+    resizer.classList.add("dragging");
+    document.body.style.userSelect = "none";
+    document.body.style.cursor = "col-resize";
+    resizer.setPointerCapture(e.pointerId);
+    e.preventDefault();
+  });
+
+  resizer.addEventListener("pointermove", (e) => {
+    if (!dragging) return;
+    applySidebarWidth(dragStartWidth + (e.clientX - dragStartX));
+  });
+
+  function stopDrag(e: PointerEvent) {
+    if (!dragging) return;
+    dragging = false;
+    resizer.classList.remove("dragging");
+    document.body.style.userSelect = "";
+    document.body.style.cursor = "";
+    if (resizer.hasPointerCapture(e.pointerId)) {
+      resizer.releasePointerCapture(e.pointerId);
+    }
+  }
+
+  resizer.addEventListener("pointerup", stopDrag);
+  resizer.addEventListener("pointercancel", stopDrag);
+  resizer.addEventListener("dblclick", () => {
+    applySidebarWidth(DEFAULT_SIDEBAR_WIDTH);
+  });
+
+  window.addEventListener("resize", () => {
+    if (window.innerWidth > 740) {
+      applySidebarWidth(currentSidebarWidth);
+    }
+  });
+
   const detailPane = el("main", "detail-pane");
   const bannerSlot = el("div", "banner-slot");
   const detailContent = el("div", "detail-content");
@@ -344,6 +406,7 @@ function mountShell() {
   const modalRoot = el("div", "modal-root");
 
   shell.appendChild(sidebar);
+  shell.appendChild(resizer);
   shell.appendChild(detailPane);
   root.appendChild(shell);
   root.appendChild(modalRoot);
