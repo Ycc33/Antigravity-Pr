@@ -5,10 +5,11 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { BindingStore, normalizePrKey } from "./bindings.mjs";
 import {
-  loadConversationSummaries,
+  clearConversationIndexCache,
+  getConversationIndex,
+  matchProjectForRepo,
   readRecentUserPrompts,
   resolveConversationForPr,
-  scanPrConversationMatches,
 } from "./conversations.mjs";
 import { clearPrCache, fetchMyPrs, fetchPrDetail } from "./github.mjs";
 import { copyToClipboard, resolveDataDir } from "./utils.mjs";
@@ -34,13 +35,18 @@ function readUiHtml() {
   return fs.readFileSync(htmlPath, "utf8");
 }
 
-/** Combine PR list with local conversation summaries, transcript matches, and manual bindings. */
+function hasConversationServiceEnv() {
+  return Boolean(
+    process.env.ANTIGRAVITY_LS_ADDRESS?.trim() && process.env.ANTIGRAVITY_CSRF_TOKEN?.trim(),
+  );
+}
+
+/** Combine PR list with cached conversation summaries, transcript matches, and manual bindings. */
 async function buildEnrichedPrList({ state = "open", repo = "", refresh = false } = {}) {
-  const [prs, summaries] = await Promise.all([
+  const [prs, index] = await Promise.all([
     fetchMyPrs(state, refresh),
-    loadConversationSummaries(),
+    getConversationIndex(refresh),
   ]);
-  const matchMap = await scanPrConversationMatches(summaries.byId);
 
   const repoFilter = String(repo || "").trim().toLowerCase();
   const filtered = repoFilter
@@ -55,8 +61,8 @@ async function buildEnrichedPrList({ state = "open", repo = "", refresh = false 
     const { conversation, candidates } = resolveConversationForPr(
       pr.key,
       bindingStore,
-      matchMap,
-      summaries.byId,
+      index.matchMap,
+      index.summaries.byId,
     );
     return {
       ...pr,
@@ -70,6 +76,8 @@ async function buildEnrichedPrList({ state = "open", repo = "", refresh = false 
     state,
     total: enriched.length,
     repos,
+    projects: index.projects.map((p) => ({ projectId: p.projectId, name: p.name })),
+    canCreateConversation: hasConversationServiceEnv(),
     prs: enriched,
   };
 }
@@ -87,6 +95,72 @@ function formatPrListMarkdown(payload) {
     lines.push(`- **${pr.repoName} #${pr.number}** [${statusLabel}] [${pr.title}](${pr.url})${convText}`);
   }
   return lines.join("\n");
+}
+
+function buildContinuePrPrompt(detail, extraNote = "") {
+  const fileLines = (detail.files || [])
+    .slice(0, 15)
+    .map((f) => `- \`${f.path}\` (+${f.additions} / -${f.deletions})`)
+    .join("\n");
+  const bodySnippet = (detail.body || "").trim().slice(0, 1800);
+
+  const parts = [
+    `请帮我继续处理我创建的 Pull Request **${detail.key}**：`,
+    `- 标题：${detail.title}`,
+    `- 链接：${detail.url}`,
+    `- 分支：\`${detail.headRefName}\` → \`${detail.baseRefName}\`（+${detail.additions} / -${detail.deletions}，共 ${detail.changedFiles} 个文件）`,
+  ];
+  if (extraNote && extraNote.trim()) {
+    parts.push(`- 补充说明：${extraNote.trim()}`);
+  }
+  if (bodySnippet) {
+    parts.push("", "### PR 概述", bodySnippet);
+  }
+  if (fileLines) {
+    parts.push("", "### 主要变更文件", fileLines);
+  }
+  parts.push(
+    "",
+    `若 \`agy-pr-review_pr\` 的 \`bind_pr_conversation\` 工具可用，请先将 \`${detail.key}\` 与当前对话（\`$ANTIGRAVITY_CONVERSATION_ID\`）绑定，然后基于当前分支与上述 PR 信息准备继续处理。`,
+  );
+  return parts.join("\n");
+}
+
+async function createAntigravityConversation({ projectId, title, promptText }) {
+  const addr = process.env.ANTIGRAVITY_LS_ADDRESS?.trim();
+  const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN?.trim();
+  if (!addr || !csrf) {
+    throw new Error("当前插件进程未获取到 ANTIGRAVITY_LS_ADDRESS 或 ANTIGRAVITY_CSRF_TOKEN 环境变量，无法直接创建对话。");
+  }
+
+  const payload = {
+    title,
+    prompt: [{ text: promptText }],
+  };
+  if (projectId && projectId.trim()) {
+    payload.projectId = projectId.trim();
+  }
+
+  const resp = await fetch(`http://${addr}/product.v1.ConversationService/CreateConversation`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Connect-Protocol-Version": "1",
+      "x-antigravity-csrf-token": csrf,
+    },
+    body: JSON.stringify(payload),
+  });
+
+  const text = await resp.text();
+  if (!resp.ok) {
+    throw new Error(`ConversationService/CreateConversation failed (${resp.status}): ${text}`);
+  }
+  const parsed = JSON.parse(text);
+  const conv = parsed.conversation;
+  if (!conv?.id) {
+    throw new Error(`ConversationService returned invalid response: ${text}`);
+  }
+  return conv;
 }
 
 const server = new McpServer(
@@ -159,6 +233,10 @@ server.registerTool(
   async (args = {}) => {
     try {
       const state = args.state || "open";
+      if (args.refresh) {
+        clearPrCache();
+        clearConversationIndexCache();
+      }
       const payload = await buildEnrichedPrList({
         state,
         repo: args.repo || "",
@@ -172,7 +250,15 @@ server.registerTool(
       return {
         isError: true,
         content: [{ type: "text", text: `读取 PR 列表失败：${err.message}` }],
-        structuredContent: { error: err.message, prs: [], total: 0, repos: [], state: args.state || "open" },
+        structuredContent: {
+          error: err.message,
+          prs: [],
+          total: 0,
+          repos: [],
+          projects: [],
+          canCreateConversation: hasConversationServiceEnv(),
+          state: args.state || "open",
+        },
       };
     }
   },
@@ -197,6 +283,7 @@ server.registerTool(
       const state = args.state || "open";
       if (args.refresh) {
         clearPrCache();
+        clearConversationIndexCache();
       }
       const payload = await buildEnrichedPrList({
         state,
@@ -211,7 +298,14 @@ server.registerTool(
       return {
         isError: true,
         content: [{ type: "text", text: `拉取 PR 失败：${err.message}` }],
-        structuredContent: { error: err.message, prs: [], total: 0, repos: [] },
+        structuredContent: {
+          error: err.message,
+          prs: [],
+          total: 0,
+          repos: [],
+          projects: [],
+          canCreateConversation: hasConversationServiceEnv(),
+        },
       };
     }
   },
@@ -225,30 +319,33 @@ server.registerTool(
     inputSchema: {
       repo: z.string().describe("仓库全名，例如 owner/repo"),
       number: z.number().int().positive().describe("PR 编号"),
+      refresh: z.boolean().optional().describe("是否强制刷新缓存"),
     },
     _meta: {
       ui: { visibility: ["app"] },
     },
   },
-  async ({ repo, number }) => {
+  async ({ repo, number, refresh }) => {
     try {
-      const [detail, summaries] = await Promise.all([
-        fetchPrDetail(repo, number),
-        loadConversationSummaries(),
+      const [detail, index] = await Promise.all([
+        fetchPrDetail(repo, number, Boolean(refresh)),
+        getConversationIndex(false),
       ]);
-      const matchMap = await scanPrConversationMatches(summaries.byId);
       const { conversation, candidates } = resolveConversationForPr(
         detail.key,
         bindingStore,
-        matchMap,
-        summaries.byId,
+        index.matchMap,
+        index.summaries.byId,
       );
       const recentPrompts = conversation
         ? await readRecentUserPrompts(conversation.conversationId, 2)
         : [];
+      const matchedProjectId = matchProjectForRepo(index.projects, detail.repoName);
 
       const result = {
         ...detail,
+        matchedProjectId,
+        canCreateConversation: hasConversationServiceEnv(),
         conversation: conversation ? { ...conversation, recentPrompts } : null,
         candidates,
       };
@@ -281,16 +378,16 @@ server.registerTool(
   },
   async (args = {}) => {
     try {
-      const { topLevel } = await loadConversationSummaries();
+      const index = await getConversationIndex(false);
       const q = String(args.query || "").trim().toLowerCase();
       const filtered = q
-        ? topLevel.filter(
+        ? index.summaries.topLevel.filter(
             (c) =>
               c.title.toLowerCase().includes(q) ||
               c.preview.toLowerCase().includes(q) ||
               c.id.toLowerCase().includes(q),
           )
-        : topLevel;
+        : index.summaries.topLevel;
       const limit = args.limit || 80;
       const items = filtered.slice(0, limit);
       return {
@@ -328,8 +425,8 @@ server.registerTool(
       const cid = String(conversationId || "").trim();
 
       if (cid && !resolvedTitle) {
-        const { byId } = await loadConversationSummaries();
-        resolvedTitle = byId.get(cid)?.title || cid;
+        const index = await getConversationIndex(false);
+        resolvedTitle = index.summaries.byId.get(cid)?.title || cid;
       }
 
       const binding = bindingStore.set(normalizedKey, cid, resolvedTitle);
@@ -349,6 +446,111 @@ server.registerTool(
         isError: true,
         content: [{ type: "text", text: `绑定失败：${err.message}` }],
         structuredContent: { error: err.message },
+      };
+    }
+  },
+);
+
+server.registerTool(
+  "create_pr_conversation",
+  {
+    title: "为 PR 开启新对话并继续",
+    description: "在 Antigravity 中创建包含该 PR 概述与背景的新对话，并自动将其绑定到该 PR。",
+    inputSchema: {
+      repo: z.string().describe("仓库全名，例如 owner/repo"),
+      number: z.number().int().positive().describe("PR 编号"),
+      projectId: z.string().optional().describe("可选，目标 Antigravity 项目 ID；省略时自动按仓库匹配"),
+      extraNote: z.string().optional().describe("可选，追加给新对话的补充要求"),
+    },
+    _meta: {
+      ui: { visibility: ["app", "model"] },
+    },
+  },
+  async ({ repo, number, projectId, extraNote }) => {
+    try {
+      const [detail, index] = await Promise.all([
+        fetchPrDetail(repo, number, false),
+        getConversationIndex(false),
+      ]);
+      const targetProjectId = (projectId || "").trim() || matchProjectForRepo(index.projects, detail.repoName);
+      const convTitle = `${detail.repoName} #${detail.number}: ${detail.title}`.slice(0, 90);
+      const promptText = buildContinuePrPrompt(detail, extraNote);
+
+      const created = await createAntigravityConversation({
+        projectId: targetProjectId,
+        title: convTitle,
+        promptText,
+      });
+
+      const finalTitle =
+        created.annotations?.title || created.state?.summary || convTitle;
+      bindingStore.set(detail.key, created.id, finalTitle);
+      clearConversationIndexCache();
+      await copyToClipboard(finalTitle).catch(() => {});
+
+      const linkedConv = {
+        conversationId: created.id,
+        title: finalTitle,
+        lastModifiedTime: created.state?.updateTime || new Date().toISOString(),
+        projectId: created.metadata?.projectId || targetProjectId,
+        source: "manual",
+        recentPrompts: [promptText.slice(0, 160)],
+      };
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: `已为 ${detail.key} 开启新对话：[${finalTitle}](conversation://${created.id})`,
+          },
+        ],
+        structuredContent: {
+          created: true,
+          prKey: detail.key,
+          conversation: linkedConv,
+        },
+      };
+    } catch (err) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `开启新对话失败：${err.message}` }],
+        structuredContent: { created: false, error: err.message },
+      };
+    }
+  },
+);
+
+server.registerTool(
+  "prepare_continue_pr_prompt",
+  {
+    title: "复制 PR 续作上下文",
+    description: "生成包含 PR 概述、分支与变更文件的续作提示词并写入剪贴板，便于在新对话粘贴发送并自动绑定。",
+    inputSchema: {
+      repo: z.string().describe("仓库全名，例如 owner/repo"),
+      number: z.number().int().positive().describe("PR 编号"),
+    },
+    _meta: {
+      ui: { visibility: ["app"] },
+    },
+  },
+  async ({ repo, number }) => {
+    try {
+      const detail = await fetchPrDetail(repo, number, false);
+      const promptText = buildContinuePrPrompt(detail);
+      await copyToClipboard(promptText);
+      return {
+        content: [{ type: "text", text: `已复制 ${detail.key} 的续作上下文（${promptText.length} 字符）` }],
+        structuredContent: {
+          copied: true,
+          prKey: detail.key,
+          promptLength: promptText.length,
+        },
+      };
+    } catch (err) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `生成续作上下文失败：${err.message}` }],
+        structuredContent: { copied: false, error: err.message },
       };
     }
   },

@@ -12,6 +12,9 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const PR_URL_GLOBAL_RE = /https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)/g;
 const MAX_TRANSCRIPT_BYTES = 50 * 1024 * 1024;
 
+let cachedIndex = null;
+let inflightIndexPromise = null;
+
 function deriveDisplayTitle(row) {
   const title = (row.title || "").trim();
   if (title) return title;
@@ -22,25 +25,48 @@ function deriveDisplayTitle(row) {
   return row.conversation_id;
 }
 
+function parseWorkspacePaths(workspaceUrisRaw) {
+  if (!workspaceUrisRaw) return [];
+  try {
+    const arr = JSON.parse(workspaceUrisRaw);
+    if (!Array.isArray(arr)) return [];
+    return arr
+      .map((u) => {
+        const s = String(u || "").trim();
+        const withoutScheme = s.replace(/^file:\/\//i, "");
+        try {
+          return decodeURIComponent(withoutScheme);
+        } catch {
+          return withoutScheme;
+        }
+      })
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
 /**
- * Query local Antigravity conversation summaries (read-only) via sqlite3 CLI.
- * Returns both a full map by conversationId and top-level conversation list.
+ * Query local Antigravity conversation summaries (read-only via PRAGMA query_only)
+ * and extract projectId -> workspace mappings.
  */
 export async function loadConversationSummaries() {
   const byId = new Map();
   const topLevel = [];
+  const projectMap = new Map();
 
   if (!fs.existsSync(SUMMARIES_DB_PATH)) {
-    return { byId, topLevel };
+    return { byId, topLevel, projects: [] };
   }
 
   const sql =
     "SELECT conversation_id, title, preview, last_modified_time, project_id, parent_conversation_id, workspace_uris " +
     "FROM conversation_summaries ORDER BY last_modified_time DESC;";
-  const dbUri = `file://${SUMMARIES_DB_PATH}?mode=ro`;
-  const { stdout } = await runCmd("/usr/bin/sqlite3", ["-json", dbUri, sql], {
-    timeoutMs: 10000,
-  });
+  const { stdout } = await runCmd(
+    "/usr/bin/sqlite3",
+    ["-cmd", ".timeout 5000", "-cmd", "PRAGMA query_only = ON;", "-json", SUMMARIES_DB_PATH, sql],
+    { timeoutMs: 10000 },
+  );
 
   const rows = stdout.trim() ? JSON.parse(stdout) : [];
   for (const row of rows) {
@@ -59,9 +85,57 @@ export async function loadConversationSummaries() {
     if (!item.parentConversationId) {
       topLevel.push(item);
     }
+
+    if (item.projectId) {
+      const paths = parseWorkspacePaths(item.workspaceUris);
+      if (!projectMap.has(item.projectId)) {
+        const firstPath = paths[0] || "";
+        const baseName = firstPath ? path.basename(firstPath) : item.projectId.slice(0, 8);
+        projectMap.set(item.projectId, {
+          projectId: item.projectId,
+          name: baseName,
+          paths: [...paths],
+        });
+      } else if (paths.length > 0) {
+        const existing = projectMap.get(item.projectId);
+        for (const p of paths) {
+          if (!existing.paths.includes(p)) existing.paths.push(p);
+        }
+      }
+    }
   }
 
-  return { byId, topLevel };
+  return { byId, topLevel, projects: Array.from(projectMap.values()) };
+}
+
+function normalizeRepoToken(s) {
+  return String(s || "").toLowerCase().replace(/[-_]/g, "");
+}
+
+/** Match a GitHub repository short name to a local Antigravity projectId if possible. */
+export function matchProjectForRepo(projects, repoName) {
+  const target = String(repoName || "").trim().toLowerCase();
+  if (!target || !Array.isArray(projects) || projects.length === 0) return "";
+
+  // Pass 1: exact basename match (case-insensitive)
+  for (const proj of projects) {
+    for (const p of proj.paths || []) {
+      if (path.basename(p).toLowerCase() === target) {
+        return proj.projectId;
+      }
+    }
+  }
+
+  // Pass 2: normalized match ignoring '-' vs '_' (e.g. plum-cat vs plum_cat)
+  const normTarget = normalizeRepoToken(target);
+  for (const proj of projects) {
+    for (const p of proj.paths || []) {
+      if (normalizeRepoToken(path.basename(p)) === normTarget) {
+        return proj.projectId;
+      }
+    }
+  }
+  return "";
 }
 
 /**
@@ -127,7 +201,6 @@ async function scanSingleTranscript(transcriptPath, convId, prMatchMap) {
 
 /**
  * Scan brain transcripts for PR references and join with conversation summaries.
- * Returns Map<prKey, Array<{ conversationId, title, lastModifiedTime, projectId, score, source }>>.
  */
 export async function scanPrConversationMatches(summaryById) {
   const rawMap = new Map();
@@ -174,6 +247,44 @@ export async function scanPrConversationMatches(summaryById) {
   }
 
   return resolved;
+}
+
+/**
+ * Single-flight cached loader for conversation summaries, project list, and transcript matches.
+ * Avoids repeated concurrent sqlite3 calls and full-directory scans across rapid clicks.
+ */
+export async function getConversationIndex(forceRefresh = false) {
+  if (!forceRefresh && cachedIndex) {
+    return cachedIndex;
+  }
+  if (!forceRefresh && inflightIndexPromise) {
+    return inflightIndexPromise;
+  }
+
+  const loadTask = (async () => {
+    const summaries = await loadConversationSummaries();
+    const matchMap = await scanPrConversationMatches(summaries.byId);
+    const index = {
+      summaries,
+      matchMap,
+      projects: summaries.projects,
+    };
+    cachedIndex = index;
+    return index;
+  })();
+
+  inflightIndexPromise = loadTask;
+  try {
+    return await loadTask;
+  } finally {
+    if (inflightIndexPromise === loadTask) {
+      inflightIndexPromise = null;
+    }
+  }
+}
+
+export function clearConversationIndexCache() {
+  cachedIndex = null;
 }
 
 /**
