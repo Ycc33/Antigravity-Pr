@@ -1,12 +1,13 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
 <head>
   <meta charset="utf-8" />
+  <meta name="color-scheme" content="dark" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>我的 PR</title>
   <style>
     :root {
-      color-scheme: dark light;
+      color-scheme: dark;
       --bg-app: var(--color-background-primary, #131417);
       --bg-sidebar: var(--color-background-secondary, #191b1f);
       --bg-elevated: var(--color-background-tertiary, #22252b);
@@ -26,6 +27,20 @@
       --draft: #71717a;
       --font-sans: var(--font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", system-ui, sans-serif);
       --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    html[data-theme="light"] {
+      color-scheme: light;
+      --bg-app: var(--color-background-primary, #ffffff);
+      --bg-sidebar: var(--color-background-secondary, #f5f6f8);
+      --bg-elevated: var(--color-background-tertiary, #eceef2);
+      --bg-hover: rgba(0, 0, 0, 0.05);
+      --bg-selected: rgba(37, 99, 235, 0.10);
+      --text-main: var(--color-text-primary, #18181b);
+      --text-sub: var(--color-text-secondary, #52525b);
+      --text-muted: var(--color-text-tertiary, #71717a);
+      --border-subtle: var(--color-border-primary, rgba(0, 0, 0, 0.08));
+      --border-strong: var(--color-border-secondary, rgba(0, 0, 0, 0.16));
     }
 
     * {
@@ -50,6 +65,7 @@
       height: 100%;
       display: flex;
       overflow: hidden;
+      background: var(--bg-app);
     }
 
     /* Sidebar */
@@ -113,7 +129,7 @@
       border-color: var(--border-strong);
     }
 
-    .icon-btn:disabled {
+    .icon-btn:disabled, .btn:disabled {
       opacity: 0.45;
       cursor: not-allowed;
     }
@@ -156,8 +172,7 @@
       border-bottom: 1px solid var(--border-subtle);
     }
 
-    .search-input, .repo-select, .modal-search-input {
-      width: 100%;
+    .search-input, .repo-select, .modal-search-input, .project-select {
       background: var(--bg-app);
       color: var(--text-main);
       border: 1px solid var(--border-subtle);
@@ -168,7 +183,16 @@
       outline: none;
     }
 
-    .search-input:focus, .repo-select:focus, .modal-search-input:focus {
+    .search-input, .repo-select, .modal-search-input {
+      width: 100%;
+    }
+
+    .project-select {
+      padding: 5px 9px;
+      max-width: 190px;
+    }
+
+    .search-input:focus, .repo-select:focus, .modal-search-input:focus, .project-select:focus {
       border-color: var(--accent);
     }
 
@@ -375,18 +399,18 @@
       color: var(--accent-text);
       font-weight: 600;
     }
-    .btn-primary:hover { background: var(--accent-hover); }
+    .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
     .btn-secondary {
       background: var(--bg-elevated);
       color: var(--text-main);
       border-color: var(--border-strong);
     }
-    .btn-secondary:hover { background: var(--bg-hover); }
+    .btn-secondary:hover:not(:disabled) { background: var(--bg-hover); }
     .btn-ghost {
       background: transparent;
       color: var(--text-sub);
     }
-    .btn-ghost:hover {
+    .btn-ghost:hover:not(:disabled) {
       background: var(--bg-hover);
       color: var(--text-main);
     }

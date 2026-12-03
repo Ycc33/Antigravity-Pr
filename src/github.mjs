@@ -10,6 +10,7 @@ const VIEW_FIELDS =
   "statusCheckRollup,labels,comments,files";
 
 const prListCache = new Map();
+const prDetailCache = new Map();
 
 /** Fetch PRs authored by @me via gh CLI, reusing memory cache unless refresh=true. */
 export async function fetchMyPrs(state = "open", refresh = false) {
@@ -55,13 +56,14 @@ export async function fetchMyPrs(state = "open", refresh = false) {
   return normalized;
 }
 
-/** Clear in-memory PR list cache (for example when forcing a refresh). */
+/** Clear in-memory PR list and detail caches (for example when forcing a refresh). */
 export function clearPrCache() {
   prListCache.clear();
+  prDetailCache.clear();
 }
 
 /** Fetch full PR details (overview body, diff stats, files, reviews, checks) via gh pr view. */
-export async function fetchPrDetail(repo, number) {
+export async function fetchPrDetail(repo, number, refresh = false) {
   const safeRepo = String(repo || "").trim();
   if (!REPO_NAME_RE.test(safeRepo)) {
     throw new Error(`Invalid repository format: "${safeRepo}"`);
@@ -71,13 +73,18 @@ export async function fetchPrDetail(repo, number) {
     throw new Error(`Invalid PR number: "${number}"`);
   }
 
+  const cacheKey = `${safeRepo}#${prNum}`;
+  if (!refresh && prDetailCache.has(cacheKey)) {
+    return prDetailCache.get(cacheKey);
+  }
+
   const { stdout } = await runCmd(
     "gh",
     ["pr", "view", String(prNum), "-R", safeRepo, "--json", VIEW_FIELDS],
     { timeoutMs: 25000 },
   );
   const raw = JSON.parse(stdout);
-  return {
+  const detail = {
     key: `${safeRepo}#${raw.number}`,
     repo: safeRepo,
     repoName: safeRepo.split("/").pop() || safeRepo,
@@ -133,4 +140,7 @@ export async function fetchPrDetail(repo, number) {
         }))
       : [],
   };
+
+  prDetailCache.set(cacheKey, detail);
+  return detail;
 }
