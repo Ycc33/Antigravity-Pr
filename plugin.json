@@ -1,0 +1,12 @@
+{
+  "name": "agy-pr-review",
+  "displayName": "我的 PR",
+  "version": "1.0.0",
+  "description": "在 Antigravity 左侧栏常驻查看你创建的 GitHub Pull Requests、阅读完整概述与变更文件，并一键返回关联的原始对话继续工作。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开「我的 PR」面板查看我创建的待合入 PR",
+    "列出我所有已打开的 PR 并附上返回原对话链接",
+    "把当前对话绑定到刚刚创建的 PR"
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "name": "agy-pr-review",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Antigravity 左侧栏常驻 PR 审查插件（MCP App），读取由当前用户创建的 GitHub PR 概述并一键返回关联对话继续进行。",
+  "scripts": {
+    "build": "node scripts/build.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.0.4",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "marked": "^18.4.0",
+    "zod": "^4.2.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}
