@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "pr": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/bin/server.cjs",
+        "--data-dir=${PLUGIN_DATA}"
+      ],
+      "env": {
+        "PR_REVIEW_HTML": "${PLUGIN_ROOT}/ui/app.html"
+      }
+    }
+  }
+}

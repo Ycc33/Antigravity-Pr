@@ -1,0 +1,1 @@
+当你在对话中执行 `gh pr create` 成功创建 GitHub Pull Request 后，若 `agy-pr-review_pr` 的 `bind_pr_conversation` MCP 工具可用，主动调用一次该工具，将新建的 PR 链接与当前对话（`$ANTIGRAVITY_CONVERSATION_ID`）绑定，以便用户在「我的 PR」插件面板中一键返回当前对话继续处理后续评审意见。
