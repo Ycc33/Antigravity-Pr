@@ -3,7 +3,7 @@ name: pr-review
 description: 查看由当前用户创建的 GitHub PR 列表与概述，关联 Antigravity 对话并通过点击链接或 ⌘K 快速返回原对话继续开发。当用户要求查看自己创建的 PR、查看 PR 概述或跳转到创建 PR 的对话时使用。
 ---
 
-# 我的 PR（`agy-pr-review`）
+# 代码审核（`agy-pr-review`）
 
 ## 使用场景
 
@@ -17,4 +17,4 @@ description: 查看由当前用户创建的 GitHub PR 列表与概述，关联 A
      - `conversationId`: 目标 Antigravity 对话 UUID（当前对话为 `$ANTIGRAVITY_CONVERSATION_ID`）。
 
 3. **常驻全页入口**
-   - 用户可在 Antigravity 左侧栏 **Plugins > 我的 PR** 打开全页界面，或在右侧辅助栏 `+` 菜单打开 **我的 PR**。
+   - 用户可在 Antigravity 左侧栏 **Plugins > 代码审核** 打开全页界面，或在右侧辅助栏 `+` 菜单打开 **代码审核**。

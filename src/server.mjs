@@ -180,7 +180,7 @@ server.registerResource(
   "PR Review App",
   APP_URI,
   {
-    title: "我的 PR 审查面板",
+    title: "代码审核面板",
     description: "查看由当前用户创建的 GitHub PR 概述，并一键返回关联的 Antigravity 对话继续进行。",
     mimeType: APP_MIME_TYPE,
     _meta: {
@@ -211,8 +211,8 @@ server.registerResource(
 server.registerTool(
   "open_pr_review",
   {
-    title: "我的 PR",
-    description: "打开「我的 PR」交互面板，读取当前 GitHub 账号创建的 Pull Requests 概述并跳转回来源对话继续。",
+    title: "代码审核",
+    description: "打开「代码审核」交互面板，读取当前 GitHub 账号创建的 Pull Requests 概述并跳转回来源对话继续。",
     inputSchema: {
       state: z.enum(["open", "merged", "closed", "all"]).optional().describe("筛选 PR 状态，默认 open"),
       repo: z.string().optional().describe("按仓库名过滤"),
@@ -224,8 +224,8 @@ server.registerTool(
       },
       "com.google.antigravity/ui": {
         entrypoints: [
-          { type: "global", title: "我的 PR" },
-          { type: "aux_pane", title: "我的 PR" },
+          { type: "global", title: "代码审核" },
+          { type: "aux_pane", title: "代码审核" },
         ],
       },
     },

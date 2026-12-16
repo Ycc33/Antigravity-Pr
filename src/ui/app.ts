@@ -147,7 +147,7 @@ marked.setOptions({
   breaks: true,
 });
 
-const app = new App({ name: "我的 PR", version: "1.0.0" }, {}, { autoResize: false });
+const app = new App({ name: "代码审核", version: "1.0.0" }, {}, { autoResize: false });
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -277,7 +277,7 @@ function mountShell() {
 
   const header = el("div", "sidebar-header");
   const titleWrap = el("div", "sidebar-title-wrap");
-  titleWrap.appendChild(el("span", "sidebar-title", "我的 PR"));
+  titleWrap.appendChild(el("span", "sidebar-title", "代码审核"));
   const countPill = el("span", "count-pill", "0");
   titleWrap.appendChild(countPill);
   header.appendChild(titleWrap);
