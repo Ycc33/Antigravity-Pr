@@ -110,7 +110,56 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 8px;
       padding: 14px 14px 10px;
+    }
+
+    .sidebar-header-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .account-btn {
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-elevated);
+      color: var(--text-sub);
+      height: 28px;
+      padding: 0 9px;
+      border-radius: 7px;
+      font-size: 12px;
+      font-family: inherit;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      max-width: 150px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .account-btn:hover {
+      color: var(--text-main);
+      border-color: var(--border-strong);
+    }
+
+    .account-btn.unauthenticated {
+      border-color: rgba(239, 68, 68, 0.45);
+      color: #fca5a5;
+    }
+
+    .account-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--ok);
+      flex-shrink: 0;
+    }
+
+    .account-btn.unauthenticated .account-dot {
+      background: var(--closed);
     }
 
     .sidebar-title-wrap {
@@ -940,6 +989,160 @@
     }
 
     .mobile-only { display: none; }
+
+    /* Account Modal */
+    .account-modal-body {
+      padding: 14px 16px 18px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .account-section-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-sub);
+      margin-bottom: 8px;
+    }
+
+    .account-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .account-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: 9px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-app);
+    }
+
+    .account-row.active {
+      border-color: rgba(34, 197, 94, 0.4);
+      background: rgba(34, 197, 94, 0.06);
+    }
+
+    .account-info {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .account-name-line {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .account-login {
+      font-weight: 600;
+      font-size: 13px;
+    }
+
+    .account-host-pill {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: var(--bg-elevated);
+      color: var(--text-sub);
+    }
+
+    .account-active-tag {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: rgba(34, 197, 94, 0.16);
+      color: #4ade80;
+    }
+
+    .account-meta {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .account-row-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .login-tabs {
+      display: inline-flex;
+      background: var(--bg-app);
+      padding: 3px;
+      border-radius: 8px;
+      border: 1px solid var(--border-subtle);
+      margin-bottom: 10px;
+    }
+
+    .login-box {
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-app);
+      border-radius: 10px;
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .form-grid {
+      display: grid;
+      grid-template-columns: 1fr 120px;
+      gap: 8px;
+    }
+
+    .field-label {
+      font-size: 11.5px;
+      color: var(--text-sub);
+      margin-bottom: 4px;
+      display: block;
+    }
+
+    .device-code-box {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 12px;
+      border-radius: 9px;
+      border: 1px solid rgba(59, 130, 246, 0.4);
+      background: rgba(59, 130, 246, 0.08);
+    }
+
+    .device-code-val {
+      font-family: var(--font-mono);
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      color: var(--text-main);
+    }
+
+    .modal-inline-msg {
+      font-size: 12px;
+      padding: 8px 10px;
+      border-radius: 8px;
+    }
+    .modal-inline-msg.error {
+      background: rgba(239, 68, 68, 0.14);
+      color: #fca5a5;
+    }
+    .modal-inline-msg.info {
+      background: rgba(59, 130, 246, 0.14);
+      color: #93c5fd;
+    }
 
     @media (max-width: 740px) {
       .sidebar {

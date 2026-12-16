@@ -11,7 +11,17 @@ import {
   readRecentUserPrompts,
   resolveConversationForPr,
 } from "./conversations.mjs";
-import { clearPrCache, fetchMyPrs, fetchPrDetail } from "./github.mjs";
+import {
+  cancelGithubWebLogin,
+  clearPrCache,
+  fetchMyPrs,
+  fetchPrDetail,
+  getGithubAuthStatus,
+  loginGithubWithToken,
+  logoutGithubAccount,
+  startGithubWebLogin,
+  switchGithubAccount,
+} from "./github.mjs";
 import { copyToClipboard, resolveDataDir } from "./utils.mjs";
 
 const APP_URI = "ui://agy-pr-review/app.html";
@@ -43,9 +53,10 @@ function hasConversationServiceEnv() {
 
 /** Combine PR list with cached conversation summaries, transcript matches, and manual bindings. */
 async function buildEnrichedPrList({ state = "open", repo = "", refresh = false } = {}) {
-  const [prs, index] = await Promise.all([
+  const [prs, index, authStatus] = await Promise.all([
     fetchMyPrs(state, refresh),
     getConversationIndex(refresh),
+    getGithubAuthStatus().catch(() => null),
   ]);
 
   const repoFilter = String(repo || "").trim().toLowerCase();
@@ -78,6 +89,7 @@ async function buildEnrichedPrList({ state = "open", repo = "", refresh = false 
     repos,
     projects: index.projects.map((p) => ({ projectId: p.projectId, name: p.name })),
     canCreateConversation: hasConversationServiceEnv(),
+    activeAccount: authStatus?.activeAccount || null,
     prs: enriched,
   };
 }
@@ -247,6 +259,7 @@ server.registerTool(
         structuredContent: payload,
       };
     } catch (err) {
+      const authStatus = await getGithubAuthStatus().catch(() => null);
       return {
         isError: true,
         content: [{ type: "text", text: `读取 PR 列表失败：${err.message}` }],
@@ -257,6 +270,7 @@ server.registerTool(
           repos: [],
           projects: [],
           canCreateConversation: hasConversationServiceEnv(),
+          activeAccount: authStatus?.activeAccount || null,
           state: args.state || "open",
         },
       };
@@ -295,6 +309,7 @@ server.registerTool(
         structuredContent: payload,
       };
     } catch (err) {
+      const authStatus = await getGithubAuthStatus().catch(() => null);
       return {
         isError: true,
         content: [{ type: "text", text: `拉取 PR 失败：${err.message}` }],
@@ -305,6 +320,7 @@ server.registerTool(
           repos: [],
           projects: [],
           canCreateConversation: hasConversationServiceEnv(),
+          activeAccount: authStatus?.activeAccount || null,
         },
       };
     }
@@ -551,6 +567,201 @@ server.registerTool(
         isError: true,
         content: [{ type: "text", text: `生成续作上下文失败：${err.message}` }],
         structuredContent: { copied: false, error: err.message },
+      };
+    }
+  },
+);
+
+server.registerTool(
+  "get_github_auth_status",
+  {
+    title: "查看 GitHub 登录账号状态",
+    description: "列出本机 gh CLI 已登录的所有 GitHub 账号、当前激活账号及网页登录会话状态。",
+    inputSchema: {},
+    _meta: {
+      ui: { visibility: ["app"] },
+    },
+  },
+  async () => {
+    try {
+      const status = await getGithubAuthStatus();
+      return {
+        content: [
+          {
+            type: "text",
+            text: status.activeAccount
+              ? `当前激活账号：@${status.activeAccount.login} (${status.activeAccount.host})`
+              : "当前未登录任何 GitHub 账号",
+          },
+        ],
+        structuredContent: status,
+      };
+    } catch (err) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `查询 GitHub 账号状态失败：${err.message}` }],
+        structuredContent: {
+          accounts: [],
+          activeAccount: null,
+          envTokenOverride: false,
+          pendingLogin: null,
+          error: err.message,
+        },
+      };
+    }
+  },
+);
+
+server.registerTool(
+  "switch_github_account",
+  {
+    title: "切换 GitHub 账号",
+    description: "切换 gh CLI 当前激活的 GitHub 账号。",
+    inputSchema: {
+      host: z.string().describe("GitHub Host，例如 github.com"),
+      user: z.string().describe("目标用户名"),
+    },
+    _meta: {
+      ui: { visibility: ["app"] },
+    },
+  },
+  async ({ host, user }) => {
+    try {
+      const status = await switchGithubAccount(host, user);
+      return {
+        content: [{ type: "text", text: `已切换至 @${user} (${host})` }],
+        structuredContent: status,
+      };
+    } catch (err) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `切换账号失败：${err.message}` }],
+        structuredContent: { error: err.message },
+      };
+    }
+  },
+);
+
+server.registerTool(
+  "start_github_web_login",
+  {
+    title: "启动 GitHub 网页 OAuth 登录",
+    description: "启动 gh auth login --web 并返回一次性设备码和授权链接。",
+    inputSchema: {
+      hostname: z.string().optional().describe("GitHub Host，默认 github.com"),
+      gitProtocol: z.enum(["ssh", "https"]).optional().describe("Git 操作协议，默认 ssh"),
+    },
+    _meta: {
+      ui: { visibility: ["app"] },
+    },
+  },
+  async ({ hostname, gitProtocol } = {}) => {
+    try {
+      const res = await startGithubWebLogin({
+        hostname: hostname || "github.com",
+        gitProtocol: gitProtocol || "ssh",
+      });
+      await copyToClipboard(res.code).catch(() => {});
+      return {
+        content: [{ type: "text", text: `设备授权码：${res.code}（已复制），请打开 ${res.url}` }],
+        structuredContent: res,
+      };
+    } catch (err) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `启动 GitHub 网页登录失败：${err.message}` }],
+        structuredContent: { started: false, error: err.message },
+      };
+    }
+  },
+);
+
+server.registerTool(
+  "cancel_github_web_login",
+  {
+    title: "取消 GitHub 网页登录",
+    description: "终止正在等待授权的 gh auth login 进程。",
+    inputSchema: {},
+    _meta: {
+      ui: { visibility: ["app"] },
+    },
+  },
+  async () => {
+    const res = cancelGithubWebLogin();
+    return {
+      content: [{ type: "text", text: "已取消 GitHub 网页登录" }],
+      structuredContent: res,
+    };
+  },
+);
+
+server.registerTool(
+  "login_github_with_token",
+  {
+    title: "使用 Token 登录 GitHub",
+    description: "通过 stdin 将 Personal Access Token 传入 gh auth login --with-token 完成登录。",
+    inputSchema: {
+      token: z.string().min(1).describe("GitHub Personal Access Token"),
+      hostname: z.string().optional().describe("GitHub Host，默认 github.com"),
+      gitProtocol: z.enum(["ssh", "https"]).optional().describe("Git 操作协议，默认 ssh"),
+    },
+    _meta: {
+      ui: { visibility: ["app"] },
+    },
+  },
+  async ({ token, hostname, gitProtocol }) => {
+    try {
+      const status = await loginGithubWithToken({
+        token,
+        hostname: hostname || "github.com",
+        gitProtocol: gitProtocol || "ssh",
+      });
+      return {
+        content: [
+          {
+            type: "text",
+            text: status.activeAccount
+              ? `Token 登录成功，当前账号：@${status.activeAccount.login}`
+              : "Token 登录成功",
+          },
+        ],
+        structuredContent: status,
+      };
+    } catch (err) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `Token 登录失败：${err.message}` }],
+        structuredContent: { error: err.message },
+      };
+    }
+  },
+);
+
+server.registerTool(
+  "logout_github_account",
+  {
+    title: "退出 GitHub 账号",
+    description: "从本地 gh CLI 注销指定 GitHub 账号。",
+    inputSchema: {
+      host: z.string().describe("GitHub Host，例如 github.com"),
+      user: z.string().describe("要退出的用户名"),
+    },
+    _meta: {
+      ui: { visibility: ["app"] },
+    },
+  },
+  async ({ host, user }) => {
+    try {
+      const status = await logoutGithubAccount(host, user);
+      return {
+        content: [{ type: "text", text: `已退出 @${user} (${host})` }],
+        structuredContent: status,
+      };
+    } catch (err) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `退出账号失败：${err.message}` }],
+        structuredContent: { error: err.message },
       };
     }
   },

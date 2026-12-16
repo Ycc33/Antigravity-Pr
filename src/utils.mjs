@@ -27,10 +27,10 @@ export function buildExecEnv() {
 
 /** Run a subprocess cleanly without shell interpolation and capture stdout/stderr. */
 export function runCmd(command, args, options = {}) {
-  const { input = null, timeoutMs = 30000 } = options;
+  const { input = null, timeoutMs = 30000, extraEnv = null } = options;
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, {
-      env: buildExecEnv(),
+      env: extraEnv ? { ...buildExecEnv(), ...extraEnv } : buildExecEnv(),
       stdio: ["pipe", "pipe", "pipe"],
     });
 

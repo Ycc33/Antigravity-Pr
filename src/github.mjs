@@ -1,7 +1,11 @@
-import { runCmd } from "./utils.mjs";
+import { spawn } from "node:child_process";
+import { buildExecEnv, runCmd } from "./utils.mjs";
 
 const REPO_NAME_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const HOSTNAME_RE = /^[A-Za-z0-9.-]+$/;
+const USERNAME_RE = /^[A-Za-z0-9-]+$/;
 const VALID_STATES = new Set(["open", "merged", "closed", "all"]);
+const VALID_PROTOCOLS = new Set(["ssh", "https"]);
 
 const SEARCH_FIELDS = "repository,number,title,url,createdAt,updatedAt,state,isDraft,author";
 const VIEW_FIELDS =
@@ -143,4 +147,246 @@ export async function fetchPrDetail(repo, number, refresh = false) {
 
   prDetailCache.set(cacheKey, detail);
   return detail;
+}
+
+let activeWebLoginChild = null;
+let pendingLoginState = null;
+
+function validateHostname(hostname) {
+  const host = String(hostname || "github.com").trim() || "github.com";
+  if (!HOSTNAME_RE.test(host)) {
+    throw new Error(`Invalid GitHub hostname: "${host}"`);
+  }
+  return host;
+}
+
+function validateUsername(user) {
+  const u = String(user || "").trim();
+  if (!USERNAME_RE.test(u)) {
+    throw new Error(`Invalid GitHub username: "${u}"`);
+  }
+  return u;
+}
+
+function validateGitProtocol(protocol) {
+  const p = String(protocol || "ssh").trim().toLowerCase() || "ssh";
+  if (!VALID_PROTOCOLS.has(p)) {
+    throw new Error(`Invalid git protocol: "${p}" (expected ssh or https)`);
+  }
+  return p;
+}
+
+/** Query all authenticated GitHub accounts via `gh auth status --json hosts`. */
+export async function getGithubAuthStatus() {
+  const { stdout } = await runCmd("gh", ["auth", "status", "--json", "hosts"], {
+    timeoutMs: 10000,
+    extraEnv: { GH_PROMPT_DISABLED: "1" },
+  });
+  const raw = JSON.parse(stdout || "{}");
+  const hostsObj = raw.hosts && typeof raw.hosts === "object" ? raw.hosts : {};
+  const accounts = [];
+
+  for (const [hostKey, list] of Object.entries(hostsObj)) {
+    if (!Array.isArray(list)) continue;
+    for (const entry of list) {
+      accounts.push({
+        host: entry.host || hostKey,
+        login: entry.login || "",
+        active: Boolean(entry.active),
+        state: entry.state || "unknown",
+        tokenSource: entry.tokenSource || "",
+        gitProtocol: entry.gitProtocol || "",
+        scopes: entry.scopes || "",
+      });
+    }
+  }
+
+  accounts.sort((a, b) => {
+    if (a.active !== b.active) return a.active ? -1 : 1;
+    if (a.host !== b.host) return a.host.localeCompare(b.host);
+    return a.login.localeCompare(b.login);
+  });
+
+  const activeAccount =
+    accounts.find((a) => a.active && a.host === "github.com") ||
+    accounts.find((a) => a.active) ||
+    null;
+
+  return {
+    accounts,
+    activeAccount,
+    envTokenOverride: Boolean(process.env.GH_TOKEN || process.env.GITHUB_TOKEN),
+    pendingLogin: pendingLoginState ? { ...pendingLoginState } : null,
+  };
+}
+
+/** Switch the active GitHub account for a host and clear PR caches. */
+export async function switchGithubAccount(host, user) {
+  const safeHost = validateHostname(host);
+  const safeUser = validateUsername(user);
+  await runCmd("gh", ["auth", "switch", "--hostname", safeHost, "--user", safeUser], {
+    timeoutMs: 10000,
+    extraEnv: { GH_PROMPT_DISABLED: "1" },
+  });
+  clearPrCache();
+  return getGithubAuthStatus();
+}
+
+/** Cancel any active background `gh auth login --web` process. */
+export function cancelGithubWebLogin() {
+  if (activeWebLoginChild) {
+    try {
+      activeWebLoginChild.kill("SIGTERM");
+    } catch {
+      // Ignore if already exited
+    }
+    activeWebLoginChild = null;
+  }
+  pendingLoginState = null;
+  return { cancelled: true };
+}
+
+/**
+ * Start `gh auth login --web` without auto-launching a browser so the UI can
+ * present the one-time device code and clickable verification link cleanly.
+ */
+export function startGithubWebLogin({ hostname = "github.com", gitProtocol = "ssh" } = {}) {
+  const safeHost = validateHostname(hostname);
+  const safeProto = validateGitProtocol(gitProtocol);
+
+  cancelGithubWebLogin();
+
+  return new Promise((resolve, reject) => {
+    const child = spawn(
+      "gh",
+      [
+        "auth",
+        "login",
+        "--web",
+        "--hostname",
+        safeHost,
+        "--git-protocol",
+        safeProto,
+        "--skip-ssh-key",
+      ],
+      {
+        env: { ...buildExecEnv(), GH_BROWSER: "/usr/bin/true" },
+        stdio: ["pipe", "pipe", "pipe"],
+      },
+    );
+
+    activeWebLoginChild = child;
+    let combined = "";
+    let sentEnter = false;
+    let resolvedCode = false;
+
+    const codeTimeout = setTimeout(() => {
+      if (!resolvedCode) {
+        cancelGithubWebLogin();
+        reject(new Error(`获取 GitHub 设备授权码超时。输出：${combined.trim() || "(无输出)"}`));
+      }
+    }, 15000);
+
+    function handleChunk(chunk) {
+      combined += chunk.toString("utf8");
+      if (!sentEnter && /press\s+enter/i.test(combined)) {
+        sentEnter = true;
+        try {
+          child.stdin.write("\n");
+        } catch {
+          // Ignore stdin write error
+        }
+      }
+
+      if (!resolvedCode) {
+        const codeMatch = combined.match(/\b([A-Z0-9]{4}-[A-Z0-9]{4})\b/);
+        if (codeMatch) {
+          resolvedCode = true;
+          clearTimeout(codeTimeout);
+          const urlMatch = combined.match(/(https?:\/\/[^\s]+\/login\/device[^\s]*)/i);
+          const url = urlMatch ? urlMatch[1] : `https://${safeHost}/login/device`;
+          const code = codeMatch[1];
+          pendingLoginState = {
+            status: "waiting",
+            code,
+            url,
+            host: safeHost,
+          };
+          resolve({ started: true, code, url, host: safeHost });
+        }
+      }
+    }
+
+    child.stdout.on("data", handleChunk);
+    child.stderr.on("data", handleChunk);
+
+    child.on("error", (err) => {
+      clearTimeout(codeTimeout);
+      if (activeWebLoginChild === child) {
+        activeWebLoginChild = null;
+      }
+      if (!resolvedCode) {
+        pendingLoginState = null;
+        reject(err);
+      } else {
+        pendingLoginState = { status: "failed", host: safeHost, error: err.message };
+      }
+    });
+
+    child.on("close", (exitCode) => {
+      clearTimeout(codeTimeout);
+      if (activeWebLoginChild === child) {
+        activeWebLoginChild = null;
+      }
+      if (!resolvedCode) {
+        pendingLoginState = null;
+        reject(new Error(`gh auth login 提前退出 (${exitCode})：${combined.trim() || "(无输出)"}`));
+      } else if (exitCode === 0) {
+        clearPrCache();
+        pendingLoginState = { status: "success", host: safeHost };
+      } else if (pendingLoginState?.status === "waiting") {
+        pendingLoginState = {
+          status: "failed",
+          host: safeHost,
+          error: combined.trim() || `退出码 ${exitCode}`,
+        };
+      }
+    });
+  });
+}
+
+/** Authenticate using a GitHub Personal Access Token passed exclusively over stdin. */
+export async function loginGithubWithToken({ token, hostname = "github.com", gitProtocol = "ssh" } = {}) {
+  const safeHost = validateHostname(hostname);
+  const safeProto = validateGitProtocol(gitProtocol);
+  const rawToken = String(token || "").trim();
+  if (!rawToken) {
+    throw new Error("请输入有效的 GitHub Personal Access Token。");
+  }
+
+  await runCmd(
+    "gh",
+    ["auth", "login", "--hostname", safeHost, "--git-protocol", safeProto, "--with-token"],
+    {
+      input: `${rawToken}\n`,
+      timeoutMs: 15000,
+      extraEnv: { GH_PROMPT_DISABLED: "1" },
+    },
+  );
+  clearPrCache();
+  pendingLoginState = null;
+  return getGithubAuthStatus();
+}
+
+/** Log out a local GitHub account from gh CLI and clear PR caches. */
+export async function logoutGithubAccount(host, user) {
+  const safeHost = validateHostname(host);
+  const safeUser = validateUsername(user);
+  await runCmd("gh", ["auth", "logout", "--hostname", safeHost, "--user", safeUser], {
+    input: "y\n",
+    timeoutMs: 10000,
+    extraEnv: { GH_PROMPT_DISABLED: "1" },
+  });
+  clearPrCache();
+  return getGithubAuthStatus();
 }

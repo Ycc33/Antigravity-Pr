@@ -63,8 +63,27 @@ interface ConversationListItem {
   projectId: string;
 }
 
+interface GithubAccount {
+  host: string;
+  login: string;
+  active: boolean;
+  state: string;
+  tokenSource: string;
+  gitProtocol: string;
+  scopes: string;
+}
+
+interface PendingWebLogin {
+  status: "waiting" | "success" | "failed" | string;
+  code?: string;
+  url?: string;
+  host: string;
+  error?: string;
+}
+
 type FilterState = "open" | "merged" | "closed" | "all";
 type DetailTab = "summary" | "changes";
+type AccountLoginTab = "web" | "token";
 
 interface AppState {
   filterState: FilterState;
@@ -90,11 +109,25 @@ interface AppState {
   canOpenLinks: boolean;
   canSendMessage: boolean;
   canCreateConversation: boolean;
+  activeAccount: GithubAccount | null;
+  accounts: GithubAccount[];
+  envTokenOverride: boolean;
+  pendingLogin: PendingWebLogin | null;
+  accountModalOpen: boolean;
+  accountLoading: boolean;
+  accountBusy: boolean;
+  accountModalMessage: { kind: "info" | "error"; text: string } | null;
+  accountLoginTab: AccountLoginTab;
+  loginHostname: string;
+  loginProtocol: "ssh" | "https";
+  tokenInput: string;
+  confirmLogoutKey: string | null;
 }
 
 interface DomRefs {
   sidebar: HTMLElement;
   countPill: HTMLElement;
+  accountBtn: HTMLButtonElement;
   refreshBtn: HTMLButtonElement;
   stateButtons: Map<FilterState, HTMLButtonElement>;
   searchInput: HTMLInputElement;
@@ -131,6 +164,19 @@ const state: AppState = {
   canOpenLinks: false,
   canSendMessage: false,
   canCreateConversation: false,
+  activeAccount: null,
+  accounts: [],
+  envTokenOverride: false,
+  pendingLogin: null,
+  accountModalOpen: false,
+  accountLoading: false,
+  accountBusy: false,
+  accountModalMessage: null,
+  accountLoginTab: "web",
+  loginHostname: "github.com",
+  loginProtocol: "ssh",
+  tokenInput: "",
+  confirmLogoutKey: null,
 };
 
 let refs: DomRefs | null = null;
@@ -282,13 +328,21 @@ function mountShell() {
   titleWrap.appendChild(countPill);
   header.appendChild(titleWrap);
 
+  const headerActions = el("div", "sidebar-header-actions");
+
+  const accountBtn = el("button", "account-btn");
+  accountBtn.title = "查看、切换或登录 GitHub 账号";
+  accountBtn.addEventListener("click", () => void openAccountModal());
+  headerActions.appendChild(accountBtn);
+
   const refreshBtn = el("button", "icon-btn", "↻");
   refreshBtn.title = "从 GitHub 刷新";
   refreshBtn.addEventListener("click", () => {
     detailCache.clear();
     void loadPrList(true);
   });
-  header.appendChild(refreshBtn);
+  headerActions.appendChild(refreshBtn);
+  header.appendChild(headerActions);
   sidebar.appendChild(header);
 
   const stateBar = el("div", "state-tabs");
@@ -414,6 +468,7 @@ function mountShell() {
   refs = {
     sidebar,
     countPill,
+    accountBtn,
     refreshBtn,
     stateButtons,
     searchInput,
@@ -438,6 +493,21 @@ function syncSidebarHeaderControls() {
   refs.refreshBtn.disabled = state.loadingList;
   for (const [key, btn] of refs.stateButtons.entries()) {
     btn.classList.toggle("active", state.filterState === key);
+  }
+  syncAccountButton();
+}
+
+function syncAccountButton() {
+  if (!refs) return;
+  const btn = refs.accountBtn;
+  btn.innerHTML = "";
+  btn.appendChild(el("span", "account-dot"));
+  if (state.activeAccount?.login) {
+    btn.classList.remove("unauthenticated");
+    btn.appendChild(el("span", undefined, `@${state.activeAccount.login} ▾`));
+  } else {
+    btn.classList.add("unauthenticated");
+    btn.appendChild(el("span", undefined, "登录 GitHub"));
   }
 }
 
@@ -514,6 +584,9 @@ function renderSidebarList(preserveScroll = true) {
     const retry = el("button", "btn btn-secondary", "重试");
     retry.addEventListener("click", () => void loadPrList(true));
     errBox.appendChild(retry);
+    const manageAcct = el("button", "btn btn-primary", "管理 / 登录 GitHub 账号");
+    manageAcct.addEventListener("click", () => void openAccountModal());
+    errBox.appendChild(manageAcct);
     refs.prList.appendChild(errBox);
     return;
   }
@@ -799,8 +872,13 @@ async function loadPrList(refresh = false) {
       repos?: string[];
       projects?: ProjectOption[];
       canCreateConversation?: boolean;
+      activeAccount?: GithubAccount | null;
       error?: string;
     };
+    if (sc.activeAccount !== undefined) {
+      state.activeAccount = sc.activeAccount || null;
+      syncAccountButton();
+    }
     if (res.isError || sc.error) {
       state.listError = sc.error || "拉取 PR 列表失败";
       state.prs = [];
@@ -810,6 +888,7 @@ async function loadPrList(refresh = false) {
         sc.repos || [],
         sc.projects || [],
         Boolean(sc.canCreateConversation),
+        sc.activeAccount,
       );
     }
   } catch (err) {
@@ -827,6 +906,7 @@ function applyListPayload(
   repos: string[],
   projects: ProjectOption[],
   canCreateConversation: boolean,
+  activeAccount?: GithubAccount | null,
 ) {
   state.prs = prs;
   state.repos = repos;
@@ -834,6 +914,9 @@ function applyListPayload(
     state.projects = projects;
   }
   state.canCreateConversation = canCreateConversation;
+  if (activeAccount !== undefined) {
+    state.activeAccount = activeAccount || null;
+  }
   state.loadingList = false;
   state.listError = null;
 
@@ -951,10 +1034,521 @@ async function runDetailFetch(repo: string, number: number, forceRefresh: boolea
 }
 
 async function openBindModal() {
+  state.accountModalOpen = false;
   state.bindModalOpen = true;
   state.bindQuery = "";
   mountBindModal();
   await fetchConversationsForModal("");
+}
+
+async function openAccountModal() {
+  state.bindModalOpen = false;
+  state.accountModalOpen = true;
+  state.accountModalMessage = null;
+  state.confirmLogoutKey = null;
+  renderAccountModal();
+  await refreshGithubAuthStatus(false);
+}
+
+function closeAccountModal() {
+  state.accountModalOpen = false;
+  state.confirmLogoutKey = null;
+  if (refs) {
+    refs.modalRoot.innerHTML = "";
+    refs.modalList = null;
+  }
+}
+
+function applyAuthStatusPayload(sc: {
+  accounts?: GithubAccount[];
+  activeAccount?: GithubAccount | null;
+  envTokenOverride?: boolean;
+  pendingLogin?: PendingWebLogin | null;
+}) {
+  state.accounts = sc.accounts || [];
+  state.activeAccount = sc.activeAccount || null;
+  state.envTokenOverride = Boolean(sc.envTokenOverride);
+  state.pendingLogin = sc.pendingLogin || null;
+  syncAccountButton();
+}
+
+async function refreshGithubAuthStatus(reloadPrsIfChanged = false) {
+  const prevLogin = state.activeAccount?.login || "";
+  state.accountLoading = true;
+  renderAccountModal();
+
+  try {
+    const res = await app.callServerTool({
+      name: "get_github_auth_status",
+      arguments: {},
+    });
+    const sc = (res.structuredContent || {}) as {
+      accounts?: GithubAccount[];
+      activeAccount?: GithubAccount | null;
+      envTokenOverride?: boolean;
+      pendingLogin?: PendingWebLogin | null;
+      error?: string;
+    };
+    if (res.isError || sc.error) {
+      state.accountModalMessage = { kind: "error", text: sc.error || "查询账号状态失败" };
+    } else {
+      applyAuthStatusPayload(sc);
+      const nextLogin = state.activeAccount?.login || "";
+      if (sc.pendingLogin?.status === "success") {
+        state.accountModalMessage = {
+          kind: "info",
+          text: nextLogin ? `授权成功，当前账号：@${nextLogin}` : "授权成功",
+        };
+      } else if (sc.pendingLogin?.status === "failed") {
+        state.accountModalMessage = {
+          kind: "error",
+          text: sc.pendingLogin.error || "网页授权未完成或失败",
+        };
+      }
+      if (reloadPrsIfChanged && (nextLogin !== prevLogin || sc.pendingLogin?.status === "success")) {
+        detailCache.clear();
+        void loadPrList(true);
+      }
+    }
+  } catch (err) {
+    state.accountModalMessage = {
+      kind: "error",
+      text: `查询账号状态失败：${err instanceof Error ? err.message : String(err)}`,
+    };
+  } finally {
+    state.accountLoading = false;
+    renderAccountModal();
+  }
+}
+
+async function handleSwitchAccount(host: string, user: string) {
+  if (state.accountBusy) return;
+  state.accountBusy = true;
+  state.accountModalMessage = null;
+  renderAccountModal();
+
+  try {
+    const res = await app.callServerTool({
+      name: "switch_github_account",
+      arguments: { host, user },
+    });
+    const sc = (res.structuredContent || {}) as {
+      accounts?: GithubAccount[];
+      activeAccount?: GithubAccount | null;
+      envTokenOverride?: boolean;
+      pendingLogin?: PendingWebLogin | null;
+      error?: string;
+    };
+    if (res.isError || sc.error) {
+      state.accountModalMessage = { kind: "error", text: sc.error || "切换账号失败" };
+    } else {
+      applyAuthStatusPayload(sc);
+      closeAccountModal();
+      detailCache.clear();
+      showBanner("success", `已切换 GitHub 账号至 @${user}`);
+      await loadPrList(true);
+      return;
+    }
+  } catch (err) {
+    state.accountModalMessage = {
+      kind: "error",
+      text: `切换失败：${err instanceof Error ? err.message : String(err)}`,
+    };
+  } finally {
+    state.accountBusy = false;
+    if (state.accountModalOpen) renderAccountModal();
+  }
+}
+
+async function handleLogoutAccount(host: string, user: string) {
+  if (state.accountBusy) return;
+  state.accountBusy = true;
+  state.accountModalMessage = null;
+  renderAccountModal();
+
+  try {
+    const res = await app.callServerTool({
+      name: "logout_github_account",
+      arguments: { host, user },
+    });
+    const sc = (res.structuredContent || {}) as {
+      accounts?: GithubAccount[];
+      activeAccount?: GithubAccount | null;
+      envTokenOverride?: boolean;
+      pendingLogin?: PendingWebLogin | null;
+      error?: string;
+    };
+    if (res.isError || sc.error) {
+      state.accountModalMessage = { kind: "error", text: sc.error || "退出账号失败" };
+    } else {
+      state.confirmLogoutKey = null;
+      applyAuthStatusPayload(sc);
+      state.accountModalMessage = { kind: "info", text: `已退出 @${user}` };
+      detailCache.clear();
+      void loadPrList(true);
+    }
+  } catch (err) {
+    state.accountModalMessage = {
+      kind: "error",
+      text: `退出失败：${err instanceof Error ? err.message : String(err)}`,
+    };
+  } finally {
+    state.accountBusy = false;
+    renderAccountModal();
+  }
+}
+
+async function handleStartWebLogin() {
+  if (state.accountBusy) return;
+  state.accountBusy = true;
+  state.accountModalMessage = null;
+  renderAccountModal();
+
+  try {
+    const res = await app.callServerTool({
+      name: "start_github_web_login",
+      arguments: {
+        hostname: state.loginHostname || "github.com",
+        gitProtocol: state.loginProtocol,
+      },
+    });
+    const sc = (res.structuredContent || {}) as {
+      started?: boolean;
+      code?: string;
+      url?: string;
+      host?: string;
+      error?: string;
+    };
+    if (res.isError || !sc.started || !sc.code) {
+      state.accountModalMessage = { kind: "error", text: sc.error || "启动网页登录失败" };
+    } else {
+      state.pendingLogin = {
+        status: "waiting",
+        code: sc.code,
+        url: sc.url || `https://${state.loginHostname}/login/device`,
+        host: sc.host || state.loginHostname,
+      };
+      state.accountModalMessage = {
+        kind: "info",
+        text: `授权码 ${sc.code} 已自动复制到剪贴板，请点击下方按钮打开 GitHub 完成授权`,
+      };
+    }
+  } catch (err) {
+    state.accountModalMessage = {
+      kind: "error",
+      text: `启动网页登录失败：${err instanceof Error ? err.message : String(err)}`,
+    };
+  } finally {
+    state.accountBusy = false;
+    renderAccountModal();
+  }
+}
+
+async function handleCancelWebLogin() {
+  try {
+    await app.callServerTool({ name: "cancel_github_web_login", arguments: {} });
+  } catch {
+    // Ignore cancel error
+  }
+  state.pendingLogin = null;
+  state.accountModalMessage = null;
+  renderAccountModal();
+}
+
+async function handleTokenLogin() {
+  if (state.accountBusy) return;
+  const token = state.tokenInput.trim();
+  if (!token) {
+    state.accountModalMessage = { kind: "error", text: "请输入 Personal Access Token" };
+    renderAccountModal();
+    return;
+  }
+
+  state.accountBusy = true;
+  state.accountModalMessage = null;
+  renderAccountModal();
+
+  try {
+    const res = await app.callServerTool({
+      name: "login_github_with_token",
+      arguments: {
+        token,
+        hostname: state.loginHostname || "github.com",
+        gitProtocol: state.loginProtocol,
+      },
+    });
+    const sc = (res.structuredContent || {}) as {
+      accounts?: GithubAccount[];
+      activeAccount?: GithubAccount | null;
+      envTokenOverride?: boolean;
+      pendingLogin?: PendingWebLogin | null;
+      error?: string;
+    };
+    if (res.isError || sc.error) {
+      state.accountModalMessage = { kind: "error", text: sc.error || "Token 登录失败" };
+    } else {
+      state.tokenInput = "";
+      applyAuthStatusPayload(sc);
+      closeAccountModal();
+      detailCache.clear();
+      showBanner(
+        "success",
+        state.activeAccount?.login ? `已登录 GitHub 账号 @${state.activeAccount.login}` : "GitHub 登录成功",
+      );
+      await loadPrList(true);
+      return;
+    }
+  } catch (err) {
+    state.accountModalMessage = {
+      kind: "error",
+      text: `Token 登录失败：${err instanceof Error ? err.message : String(err)}`,
+    };
+  } finally {
+    state.accountBusy = false;
+    if (state.accountModalOpen) renderAccountModal();
+  }
+}
+
+function renderAccountModal() {
+  if (!refs) return;
+  refs.modalRoot.innerHTML = "";
+  refs.modalList = null;
+  if (!state.accountModalOpen) return;
+
+  const backdrop = el("div", "modal-backdrop");
+  backdrop.addEventListener("click", (e) => {
+    if (e.target === backdrop) {
+      closeAccountModal();
+    }
+  });
+
+  const modal = el("div", "modal");
+  const head = el("div", "modal-head");
+  head.appendChild(el("strong", undefined, "GitHub 账号管理"));
+  const headRight = el("div", "toolbar-right");
+  const refreshAcctBtn = el("button", "icon-btn", "↻");
+  refreshAcctBtn.title = "刷新账号状态";
+  refreshAcctBtn.disabled = state.accountLoading || state.accountBusy;
+  refreshAcctBtn.addEventListener("click", () => void refreshGithubAuthStatus(true));
+  headRight.appendChild(refreshAcctBtn);
+
+  const closeBtn = el("button", "icon-btn", "✕");
+  closeBtn.addEventListener("click", closeAccountModal);
+  headRight.appendChild(closeBtn);
+  head.appendChild(headRight);
+  modal.appendChild(head);
+
+  const body = el("div", "account-modal-body");
+
+  if (state.envTokenOverride) {
+    const warn = el(
+      "div",
+      "modal-inline-msg info",
+      "检测到环境变量 GH_TOKEN / GITHUB_TOKEN 已设置，其优先级高于本地切换的 gh 账号。",
+    );
+    body.appendChild(warn);
+  }
+
+  if (state.accountModalMessage) {
+    body.appendChild(
+      el("div", `modal-inline-msg ${state.accountModalMessage.kind}`, state.accountModalMessage.text),
+    );
+  }
+
+  // Section A: Existing authenticated accounts
+  const listSection = el("div");
+  listSection.appendChild(el("div", "account-section-title", "已登录的 GitHub 账号"));
+  const listWrap = el("div", "account-list");
+
+  if (state.accountLoading && state.accounts.length === 0) {
+    listWrap.appendChild(el("div", "empty-hint", "正在检查本机 gh 登录状态…"));
+  } else if (state.accounts.length === 0) {
+    listWrap.appendChild(el("div", "empty-hint", "暂未登录任何 GitHub 账号，请在下方登录。"));
+  } else {
+    for (const acct of state.accounts) {
+      const row = el("div", `account-row ${acct.active ? "active" : ""}`);
+      const info = el("div", "account-info");
+      const nameLine = el("div", "account-name-line");
+      nameLine.appendChild(el("span", "account-login", `@${acct.login || "unknown"}`));
+      nameLine.appendChild(el("span", "account-host-pill", acct.host));
+      if (acct.active) {
+        nameLine.appendChild(el("span", "account-active-tag", "当前使用"));
+      }
+      info.appendChild(nameLine);
+
+      const metaParts = [
+        acct.state === "success" ? "状态正常" : `状态: ${acct.state}`,
+        acct.gitProtocol ? `协议: ${acct.gitProtocol}` : "",
+        acct.tokenSource ? `来源: ${acct.tokenSource}` : "",
+        acct.scopes ? `权限: ${acct.scopes}` : "",
+      ].filter(Boolean);
+      const metaEl = el("div", "account-meta", metaParts.join(" · "));
+      metaEl.title = metaParts.join(" · ");
+      info.appendChild(metaEl);
+      row.appendChild(info);
+
+      const rowActions = el("div", "account-row-actions");
+      if (!acct.active && acct.login) {
+        const switchBtn = el("button", "btn btn-primary", "切换");
+        switchBtn.disabled = state.accountBusy;
+        switchBtn.addEventListener("click", () => void handleSwitchAccount(acct.host, acct.login));
+        rowActions.appendChild(switchBtn);
+      }
+
+      if (acct.login) {
+        const acctKey = `${acct.host}:${acct.login}`;
+        if (state.confirmLogoutKey === acctKey) {
+          const confirmBtn = el("button", "btn btn-danger", "确认退出");
+          confirmBtn.disabled = state.accountBusy;
+          confirmBtn.addEventListener("click", () => void handleLogoutAccount(acct.host, acct.login));
+          rowActions.appendChild(confirmBtn);
+
+          const cancelOutBtn = el("button", "btn btn-ghost", "取消");
+          cancelOutBtn.disabled = state.accountBusy;
+          cancelOutBtn.addEventListener("click", () => {
+            state.confirmLogoutKey = null;
+            renderAccountModal();
+          });
+          rowActions.appendChild(cancelOutBtn);
+        } else {
+          const logoutBtn = el("button", "btn btn-ghost", "退出");
+          logoutBtn.disabled = state.accountBusy;
+          logoutBtn.addEventListener("click", () => {
+            state.confirmLogoutKey = acctKey;
+            renderAccountModal();
+          });
+          rowActions.appendChild(logoutBtn);
+        }
+      }
+
+      row.appendChild(rowActions);
+      listWrap.appendChild(row);
+    }
+  }
+  listSection.appendChild(listWrap);
+  body.appendChild(listSection);
+
+  // Section B: Login new account
+  const loginSection = el("div");
+  loginSection.appendChild(el("div", "account-section-title", "登录新账号 / 添加多账号"));
+
+  const tabBar = el("div", "login-tabs");
+  const webTab = el("button", `detail-tab ${state.accountLoginTab === "web" ? "active" : ""}`, "浏览器授权登录");
+  webTab.addEventListener("click", () => {
+    state.accountLoginTab = "web";
+    renderAccountModal();
+  });
+  const tokenTab = el("button", `detail-tab ${state.accountLoginTab === "token" ? "active" : ""}`, "Token 登录");
+  tokenTab.addEventListener("click", () => {
+    state.accountLoginTab = "token";
+    renderAccountModal();
+  });
+  tabBar.appendChild(webTab);
+  tabBar.appendChild(tokenTab);
+  loginSection.appendChild(tabBar);
+
+  const loginBox = el("div", "login-box");
+  const formGrid = el("div", "form-grid");
+
+  const hostWrap = el("div");
+  hostWrap.appendChild(el("label", "field-label", "GitHub Host"));
+  const hostInput = el("input", "search-input");
+  hostInput.type = "text";
+  hostInput.value = state.loginHostname;
+  hostInput.placeholder = "github.com";
+  hostInput.addEventListener("input", () => {
+    state.loginHostname = hostInput.value;
+  });
+  hostWrap.appendChild(hostInput);
+  formGrid.appendChild(hostWrap);
+
+  const protoWrap = el("div");
+  protoWrap.appendChild(el("label", "field-label", "Git 协议"));
+  const protoSelect = el("select", "repo-select");
+  for (const p of ["ssh", "https"] as const) {
+    const opt = el("option", undefined, p.toUpperCase());
+    opt.value = p;
+    if (state.loginProtocol === p) opt.selected = true;
+    protoSelect.appendChild(opt);
+  }
+  protoSelect.addEventListener("change", () => {
+    state.loginProtocol = protoSelect.value as "ssh" | "https";
+  });
+  protoWrap.appendChild(protoSelect);
+  formGrid.appendChild(protoWrap);
+  loginBox.appendChild(formGrid);
+
+  if (state.accountLoginTab === "web") {
+    if (state.pendingLogin?.status === "waiting" && state.pendingLogin.code) {
+      const codeBox = el("div", "device-code-box");
+      codeBox.appendChild(el("div", "meta-key", "一次性设备授权码（请在打开的网页中输入）："));
+      codeBox.appendChild(el("div", "device-code-val", state.pendingLogin.code));
+
+      const btnRow = el("div", "conv-card-actions");
+      const openPageBtn = el("button", "btn btn-primary", "打开 GitHub 授权页 ↗");
+      openPageBtn.addEventListener("click", () => {
+        if (state.pendingLogin?.url) void openExternalUrl(state.pendingLogin.url);
+      });
+      btnRow.appendChild(openPageBtn);
+
+      const copyCodeBtn = el("button", "btn btn-secondary", "复制授权码");
+      copyCodeBtn.addEventListener("click", () => {
+        if (state.pendingLogin?.code) {
+          void copyText(state.pendingLogin.code, `已复制授权码：${state.pendingLogin.code}`);
+        }
+      });
+      btnRow.appendChild(copyCodeBtn);
+
+      const doneBtn = el("button", "btn btn-secondary", "✓ 我已完成授权，刷新账号");
+      doneBtn.disabled = state.accountLoading;
+      doneBtn.addEventListener("click", () => void refreshGithubAuthStatus(true));
+      btnRow.appendChild(doneBtn);
+
+      const cancelBtn = el("button", "btn btn-ghost", "取消登录");
+      cancelBtn.addEventListener("click", () => void handleCancelWebLogin());
+      btnRow.appendChild(cancelBtn);
+
+      codeBox.appendChild(btnRow);
+      loginBox.appendChild(codeBox);
+    } else {
+      const startBtn = el(
+        "button",
+        "btn btn-primary",
+        state.accountBusy ? "正在获取授权码…" : "获取授权码并登录",
+      );
+      startBtn.disabled = state.accountBusy;
+      startBtn.addEventListener("click", () => void handleStartWebLogin());
+      loginBox.appendChild(startBtn);
+    }
+  } else {
+    const tokenWrap = el("div");
+    tokenWrap.appendChild(el("label", "field-label", "Personal Access Token（需包含 repo、read:org、gist 权限）"));
+    const tokenInput = el("input", "search-input");
+    tokenInput.type = "password";
+    tokenInput.value = state.tokenInput;
+    tokenInput.placeholder = "ghp_... 或 github_pat_...";
+    tokenInput.addEventListener("input", () => {
+      state.tokenInput = tokenInput.value;
+    });
+    tokenWrap.appendChild(tokenInput);
+    loginBox.appendChild(tokenWrap);
+
+    const submitTokenBtn = el(
+      "button",
+      "btn btn-primary",
+      state.accountBusy ? "正在验证并登录…" : "使用 Token 登录",
+    );
+    submitTokenBtn.disabled = state.accountBusy;
+    submitTokenBtn.addEventListener("click", () => void handleTokenLogin());
+    loginBox.appendChild(submitTokenBtn);
+  }
+
+  loginSection.appendChild(loginBox);
+  body.appendChild(loginSection);
+
+  modal.appendChild(body);
+  backdrop.appendChild(modal);
+  refs.modalRoot.appendChild(backdrop);
 }
 
 function closeBindModal() {
@@ -1495,10 +2089,15 @@ async function boot() {
       repos?: string[];
       projects?: ProjectOption[];
       canCreateConversation?: boolean;
+      activeAccount?: GithubAccount | null;
       state?: FilterState;
       error?: string;
     };
     if (sc.state) state.filterState = sc.state;
+    if (sc.activeAccount !== undefined) {
+      state.activeAccount = sc.activeAccount || null;
+      if (refs) syncAccountButton();
+    }
     if (result?.isError || sc.error) {
       state.listError = sc.error || "读取 PR 列表失败";
       state.loadingList = false;
@@ -1512,6 +2111,7 @@ async function boot() {
         sc.repos || [],
         sc.projects || [],
         Boolean(sc.canCreateConversation),
+        sc.activeAccount,
       );
     }
   };
