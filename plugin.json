@@ -1,7 +1,7 @@
 {
   "name": "agy-pr-review",
   "displayName": "代码审核",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "在 Antigravity 左侧栏常驻查看你创建的 GitHub Pull Requests、阅读完整概述与变更文件，并一键返回关联的原始对话继续工作。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

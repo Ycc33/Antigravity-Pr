@@ -14,11 +14,13 @@ import {
 import {
   cancelGithubWebLogin,
   clearPrCache,
+  closePr,
   fetchMyPrs,
   fetchPrDetail,
   getGithubAuthStatus,
   loginGithubWithToken,
   logoutGithubAccount,
+  reopenPr,
   startGithubWebLogin,
   switchGithubAccount,
 } from "./github.mjs";
@@ -178,7 +180,7 @@ async function createAntigravityConversation({ projectId, title, promptText }) {
 const server = new McpServer(
   {
     name: "agy-pr-review",
-    version: "1.0.0",
+    version: "1.1.0",
   },
   {
     capabilities: {
@@ -327,6 +329,28 @@ server.registerTool(
   },
 );
 
+/** Enrich a PR detail object with matched Antigravity conversation, recent prompts, and project ID. */
+async function enrichPrDetail(detail, index) {
+  const { conversation, candidates } = resolveConversationForPr(
+    detail.key,
+    bindingStore,
+    index.matchMap,
+    index.summaries.byId,
+  );
+  const recentPrompts = conversation
+    ? await readRecentUserPrompts(conversation.conversationId, 2)
+    : [];
+  const matchedProjectId = matchProjectForRepo(index.projects, detail.repoName);
+
+  return {
+    ...detail,
+    matchedProjectId,
+    canCreateConversation: hasConversationServiceEnv(),
+    conversation: conversation ? { ...conversation, recentPrompts } : null,
+    candidates,
+  };
+}
+
 server.registerTool(
   "get_pr_detail",
   {
@@ -347,24 +371,7 @@ server.registerTool(
         fetchPrDetail(repo, number, Boolean(refresh)),
         getConversationIndex(false),
       ]);
-      const { conversation, candidates } = resolveConversationForPr(
-        detail.key,
-        bindingStore,
-        index.matchMap,
-        index.summaries.byId,
-      );
-      const recentPrompts = conversation
-        ? await readRecentUserPrompts(conversation.conversationId, 2)
-        : [];
-      const matchedProjectId = matchProjectForRepo(index.projects, detail.repoName);
-
-      const result = {
-        ...detail,
-        matchedProjectId,
-        canCreateConversation: hasConversationServiceEnv(),
-        conversation: conversation ? { ...conversation, recentPrompts } : null,
-        candidates,
-      };
+      const result = await enrichPrDetail(detail, index);
       return {
         content: [{ type: "text", text: `${detail.key}: ${detail.title}` }],
         structuredContent: result,
@@ -374,6 +381,76 @@ server.registerTool(
         isError: true,
         content: [{ type: "text", text: `获取 PR 详情失败：${err.message}` }],
         structuredContent: { error: err.message },
+      };
+    }
+  },
+);
+
+server.registerTool(
+  "close_pr",
+  {
+    title: "关闭 Pull Request",
+    description: "手动关闭指定的 GitHub Pull Request，可选附带关闭评论。",
+    inputSchema: {
+      repo: z.string().describe("仓库全名，例如 owner/repo"),
+      number: z.number().int().positive().describe("PR 编号"),
+      comment: z.string().optional().describe("可选的关闭说明评论"),
+    },
+    _meta: {
+      ui: { visibility: ["app"] },
+    },
+  },
+  async ({ repo, number, comment }) => {
+    try {
+      const [detail, index] = await Promise.all([
+        closePr(repo, number, { comment }),
+        getConversationIndex(false),
+      ]);
+      const enriched = await enrichPrDetail(detail, index);
+      return {
+        content: [{ type: "text", text: `已关闭 ${enriched.key}: ${enriched.title}` }],
+        structuredContent: { closed: true, detail: enriched },
+      };
+    } catch (err) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `关闭 PR 失败：${err.message}` }],
+        structuredContent: { closed: false, error: err.message },
+      };
+    }
+  },
+);
+
+server.registerTool(
+  "reopen_pr",
+  {
+    title: "重新打开 Pull Request",
+    description: "重新打开已关闭（未合并）的 GitHub Pull Request，可选附带说明评论。",
+    inputSchema: {
+      repo: z.string().describe("仓库全名，例如 owner/repo"),
+      number: z.number().int().positive().describe("PR 编号"),
+      comment: z.string().optional().describe("可选的重开说明评论"),
+    },
+    _meta: {
+      ui: { visibility: ["app"] },
+    },
+  },
+  async ({ repo, number, comment }) => {
+    try {
+      const [detail, index] = await Promise.all([
+        reopenPr(repo, number, { comment }),
+        getConversationIndex(false),
+      ]);
+      const enriched = await enrichPrDetail(detail, index);
+      return {
+        content: [{ type: "text", text: `已重新打开 ${enriched.key}: ${enriched.title}` }],
+        structuredContent: { reopened: true, detail: enriched },
+      };
+    } catch (err) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `重新打开 PR 失败：${err.message}` }],
+        structuredContent: { reopened: false, error: err.message },
       };
     }
   },

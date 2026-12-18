@@ -84,6 +84,7 @@ interface PendingWebLogin {
 type FilterState = "open" | "merged" | "closed" | "all";
 type DetailTab = "summary" | "changes";
 type AccountLoginTab = "web" | "token";
+type PrActionMode = "close" | "reopen";
 
 interface AppState {
   filterState: FilterState;
@@ -122,6 +123,10 @@ interface AppState {
   loginProtocol: "ssh" | "https";
   tokenInput: string;
   confirmLogoutKey: string | null;
+  prActionModalMode: PrActionMode | null;
+  prActionComment: string;
+  prActionBusy: boolean;
+  prActionError: string | null;
 }
 
 interface DomRefs {
@@ -177,6 +182,10 @@ const state: AppState = {
   loginProtocol: "ssh",
   tokenInput: "",
   confirmLogoutKey: null,
+  prActionModalMode: null,
+  prActionComment: "",
+  prActionBusy: false,
+  prActionError: null,
 };
 
 let refs: DomRefs | null = null;
@@ -1035,6 +1044,7 @@ async function runDetailFetch(repo: string, number: number, forceRefresh: boolea
 
 async function openBindModal() {
   state.accountModalOpen = false;
+  state.prActionModalMode = null;
   state.bindModalOpen = true;
   state.bindQuery = "";
   mountBindModal();
@@ -1043,6 +1053,7 @@ async function openBindModal() {
 
 async function openAccountModal() {
   state.bindModalOpen = false;
+  state.prActionModalMode = null;
   state.accountModalOpen = true;
   state.accountModalMessage = null;
   state.confirmLogoutKey = null;
@@ -1559,6 +1570,203 @@ function closeBindModal() {
   }
 }
 
+function openPrActionModal(mode: PrActionMode) {
+  if (!state.detail) return;
+  state.bindModalOpen = false;
+  state.accountModalOpen = false;
+  state.confirmLogoutKey = null;
+  state.prActionModalMode = mode;
+  state.prActionComment = "";
+  state.prActionBusy = false;
+  state.prActionError = null;
+  renderPrActionModal();
+}
+
+function closePrActionModal() {
+  if (state.prActionBusy) return;
+  state.prActionModalMode = null;
+  state.prActionError = null;
+  if (refs) {
+    refs.modalRoot.innerHTML = "";
+    refs.modalList = null;
+  }
+}
+
+function renderPrActionModal() {
+  if (!refs) return;
+  refs.modalRoot.innerHTML = "";
+  refs.modalList = null;
+  const mode = state.prActionModalMode;
+  const detail = state.detail;
+  if (!mode || !detail) return;
+
+  const isClose = mode === "close";
+  const backdrop = el("div", "modal-backdrop");
+  backdrop.addEventListener("click", (e) => {
+    if (e.target === backdrop) closePrActionModal();
+  });
+
+  const modal = el("div", "modal");
+  const head = el("div", "modal-head");
+  head.appendChild(
+    el("strong", "", isClose ? "关闭 Pull Request" : "重新打开 Pull Request"),
+  );
+  const closeBtn = el("button", "icon-btn", "✕");
+  closeBtn.disabled = state.prActionBusy;
+  closeBtn.addEventListener("click", closePrActionModal);
+  head.appendChild(closeBtn);
+  modal.appendChild(head);
+
+  const body = el("div", "account-modal-body");
+
+  const summary = el("div", "pr-action-summary");
+  summary.appendChild(el("div", "pr-action-key", `${detail.repo} #${detail.number}`));
+  summary.appendChild(el("div", "pr-action-title", detail.title));
+  body.appendChild(summary);
+
+  if (state.prActionError) {
+    body.appendChild(el("div", "modal-inline-msg error", state.prActionError));
+  }
+
+  const commentWrap = el("div");
+  commentWrap.appendChild(
+    el(
+      "label",
+      "field-label",
+      isClose ? "关闭说明（可选，将作为评论发布到 PR）" : "重开说明（可选，将作为评论发布到 PR）",
+    ),
+  );
+  const textarea = document.createElement("textarea");
+  textarea.className = "modal-textarea";
+  textarea.placeholder = isClose ? "例如：已合并到其他分支，或暂不推进…" : "例如：继续完善并恢复审查…";
+  textarea.value = state.prActionComment;
+  textarea.disabled = state.prActionBusy;
+  textarea.addEventListener("input", () => {
+    state.prActionComment = textarea.value;
+  });
+  commentWrap.appendChild(textarea);
+  body.appendChild(commentWrap);
+
+  modal.appendChild(body);
+
+  const footer = el("div", "modal-footer");
+  const cancelBtn = el("button", "btn btn-secondary", "取消");
+  cancelBtn.disabled = state.prActionBusy;
+  cancelBtn.addEventListener("click", closePrActionModal);
+  footer.appendChild(cancelBtn);
+
+  const confirmBtn = el(
+    "button",
+    `btn ${isClose ? "btn-danger" : "btn-primary"}`,
+    state.prActionBusy
+      ? isClose
+        ? "正在关闭…"
+        : "正在打开…"
+      : isClose
+        ? "确认关闭 PR"
+        : "确认重新打开",
+  );
+  confirmBtn.disabled = state.prActionBusy;
+  confirmBtn.addEventListener("click", () => void submitPrAction());
+  footer.appendChild(confirmBtn);
+  modal.appendChild(footer);
+
+  backdrop.appendChild(modal);
+  refs.modalRoot.appendChild(backdrop);
+}
+
+async function submitPrAction() {
+  const mode = state.prActionModalMode;
+  const target = state.detail;
+  if (!mode || !target || state.prActionBusy) return;
+
+  state.prActionBusy = true;
+  state.prActionError = null;
+  renderPrActionModal();
+
+  try {
+    const res = await app.callServerTool({
+      name: mode === "close" ? "close_pr" : "reopen_pr",
+      arguments: {
+        repo: target.repo,
+        number: target.number,
+        comment: state.prActionComment.trim() || undefined,
+      },
+    });
+    const sc = res.structuredContent as {
+      closed?: boolean;
+      reopened?: boolean;
+      detail?: PrDetail;
+      error?: string;
+    } | undefined;
+
+    const ok = mode === "close" ? sc?.closed : sc?.reopened;
+    if (res.isError || !ok || !sc?.detail) {
+      state.prActionBusy = false;
+      state.prActionError = sc?.error || `${mode === "close" ? "关闭" : "重新打开"} PR 失败`;
+      renderPrActionModal();
+      return;
+    }
+
+    const updated = sc.detail;
+    detailCache.set(updated.key, updated);
+
+    const shouldRemoveFromCurrentList =
+      (mode === "close" && state.filterState === "open") ||
+      (mode === "reopen" && state.filterState === "closed");
+
+    if (shouldRemoveFromCurrentList) {
+      state.prs = state.prs.filter((p) => p.key !== updated.key);
+      state.repos = Array.from(new Set(state.prs.map((p) => p.repo))).sort();
+      if (state.repoFilter && !state.repos.includes(state.repoFilter)) {
+        state.repoFilter = "";
+      }
+      const nextFiltered = getFilteredPrs();
+      if (nextFiltered.length > 0) {
+        const nextPr = nextFiltered[0];
+        state.selectedKey = nextPr.key;
+        state.detail = null;
+        requestPrDetail(nextPr.repo, nextPr.number, false);
+      } else {
+        state.selectedKey = null;
+        state.detail = null;
+        state.mobileShowingDetail = false;
+      }
+    } else {
+      state.prs = state.prs.map((p) =>
+        p.key === updated.key
+          ? { ...p, state: updated.state, updatedAt: updated.updatedAt, title: updated.title }
+          : p,
+      );
+      if (state.selectedKey === updated.key) {
+        state.detail = updated;
+      }
+    }
+
+    state.prActionBusy = false;
+    state.prActionModalMode = null;
+    state.prActionError = null;
+    if (refs) {
+      refs.modalRoot.innerHTML = "";
+      refs.modalList = null;
+    }
+    syncSidebarHeaderControls();
+    syncRepoOptions();
+    renderSidebarList(true);
+    renderDetailPane();
+    showBanner(
+      "success",
+      mode === "close"
+        ? `已关闭 ${updated.repo} #${updated.number}`
+        : `已重新打开 ${updated.repo} #${updated.number}`,
+    );
+  } catch (err) {
+    state.prActionBusy = false;
+    state.prActionError = err instanceof Error ? err.message : String(err);
+    renderPrActionModal();
+  }
+}
+
 function mountBindModal() {
   if (!refs) return;
   refs.modalRoot.innerHTML = "";
@@ -2017,6 +2225,15 @@ function renderDetailPane() {
   toolbar.appendChild(leftTools);
 
   const rightTools = el("div", "toolbar-right");
+  if (detail.state === "OPEN") {
+    const closePrBtn = el("button", "btn btn-danger", "关闭 PR");
+    closePrBtn.addEventListener("click", () => openPrActionModal("close"));
+    rightTools.appendChild(closePrBtn);
+  } else if (detail.state === "CLOSED") {
+    const reopenPrBtn = el("button", "btn btn-secondary", "重新打开");
+    reopenPrBtn.addEventListener("click", () => openPrActionModal("reopen"));
+    rightTools.appendChild(reopenPrBtn);
+  }
   const copyLinkBtn = el("button", "btn btn-ghost", "复制链接");
   copyLinkBtn.addEventListener("click", () => void copyText(detail.url, `已复制 PR 链接：${detail.url}`));
   rightTools.appendChild(copyLinkBtn);

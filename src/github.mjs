@@ -66,8 +66,8 @@ export function clearPrCache() {
   prDetailCache.clear();
 }
 
-/** Fetch full PR details (overview body, diff stats, files, reviews, checks) via gh pr view. */
-export async function fetchPrDetail(repo, number, refresh = false) {
+/** Validate repository owner/name and positive integer PR number. */
+function validatePrTarget(repo, number) {
   const safeRepo = String(repo || "").trim();
   if (!REPO_NAME_RE.test(safeRepo)) {
     throw new Error(`Invalid repository format: "${safeRepo}"`);
@@ -76,6 +76,12 @@ export async function fetchPrDetail(repo, number, refresh = false) {
   if (!Number.isInteger(prNum) || prNum <= 0) {
     throw new Error(`Invalid PR number: "${number}"`);
   }
+  return { safeRepo, prNum };
+}
+
+/** Fetch full PR details (overview body, diff stats, files, reviews, checks) via gh pr view. */
+export async function fetchPrDetail(repo, number, refresh = false) {
+  const { safeRepo, prNum } = validatePrTarget(repo, number);
 
   const cacheKey = `${safeRepo}#${prNum}`;
   if (!refresh && prDetailCache.has(cacheKey)) {
@@ -147,6 +153,29 @@ export async function fetchPrDetail(repo, number, refresh = false) {
 
   prDetailCache.set(cacheKey, detail);
   return detail;
+}
+
+/** Run `gh pr close` or `gh pr reopen` without touching local git checkout, then fetch fresh detail. */
+async function runPrStateAction(subcommand, repo, number, { comment = "" } = {}) {
+  const { safeRepo, prNum } = validatePrTarget(repo, number);
+  const args = ["pr", subcommand, String(prNum), "-R", safeRepo];
+  const safeComment = String(comment || "").trim();
+  if (safeComment) {
+    args.push("-c", safeComment);
+  }
+  await runCmd("gh", args, { timeoutMs: 25000 });
+  clearPrCache();
+  return fetchPrDetail(safeRepo, prNum, true);
+}
+
+/** Manually close an open Pull Request via gh pr close (never passes --delete-branch). */
+export async function closePr(repo, number, options = {}) {
+  return runPrStateAction("close", repo, number, options);
+}
+
+/** Reopen a closed (unmerged) Pull Request via gh pr reopen. */
+export async function reopenPr(repo, number, options = {}) {
+  return runPrStateAction("reopen", repo, number, options);
 }
 
 let activeWebLoginChild = null;
